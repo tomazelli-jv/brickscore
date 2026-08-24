@@ -2609,9 +2609,11 @@ async function initApp() {
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('service-worker.js').catch((err) => {
-        console.warn('Service worker não pôde ser registrado.', err);
-      });
+      navigator.serviceWorker.register('service-worker.js')
+        .then((registration) => registration.update())
+        .catch((err) => {
+          console.warn('Service worker não pôde ser registrado.', err);
+        });
     });
   }
 

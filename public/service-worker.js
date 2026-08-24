@@ -1,9 +1,9 @@
-const CACHE_NAME = 'brickscore-shell-v2';
+const CACHE_NAME = 'brickscore-shell-v3-live';
 const APP_SHELL = [
   './',
   './index.html',
-  './style.css',
-  './app.js?v=20260812-3',
+  './style.css?v=20260824-live1',
+  './app.js?v=20260824-live1',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',
