@@ -664,7 +664,7 @@ const Modal = {
     document.getElementById('modal-overlay').classList.add('hidden');
     document.getElementById('modal-container').innerHTML = '';
   },
-  confirm(title, message, onConfirm, confirmLabel = 'Confirmar') {
+  confirm(title, message, onConfirm, confirmLabel = 'Confirmar', onCancel = null) {
     Modal.open(`
       <div class="modal-header"><h2>${Utils.escapeHtml(title)}</h2>
         <button class="modal-close" id="m-close">✕</button></div>
@@ -673,8 +673,9 @@ const Modal = {
         <button class="btn-secondary" id="m-cancel">Cancelar</button>
         <button class="btn-danger" id="m-confirm" style="flex:1;">${Utils.escapeHtml(confirmLabel)}</button>
       </div>`);
-    document.getElementById('m-close').onclick = Modal.close;
-    document.getElementById('m-cancel').onclick = Modal.close;
+    const cancel = () => onCancel ? onCancel() : Modal.close();
+    document.getElementById('m-close').onclick = cancel;
+    document.getElementById('m-cancel').onclick = cancel;
     document.getElementById('m-confirm').onclick = () => { onConfirm(); Modal.close(); };
   },
 };
@@ -843,6 +844,7 @@ const MatchWizard = {
         finalScoreB: Number(editing.scoreB) || 0,
         scoreAManual: true,
         scoreBManual: true,
+        live: null,
         search: '',
       };
     } else if (previousMatch) {
@@ -864,6 +866,7 @@ const MatchWizard = {
         finalScoreB: null,
         scoreAManual: false,
         scoreBManual: false,
+        live: null,
         search: '',
       };
     } else {
@@ -881,6 +884,7 @@ const MatchWizard = {
         finalScoreB: null,
         scoreAManual: false,
         scoreBManual: false,
+        live: null,
         search: '',
       };
     }
@@ -902,13 +906,18 @@ const MatchWizard = {
       <div class="modal-footer" id="mw-footer"></div>
     `);
     document.getElementById('mw-close').onclick = () => {
-      Modal.confirm('Cancelar registro', 'Deseja descartar esta partida?', Modal.close, 'Descartar');
+      if (this.state.live?.running) this.pauseLiveTimer();
+      Modal.confirm('Cancelar registro', 'Deseja descartar esta partida?', () => {
+        this.clearLiveTimer();
+        this.releaseLiveWakeLock();
+        Modal.close();
+      }, 'Descartar', () => this.render());
     };
     this.renderStep();
   },
 
   stepTitle() {
-    return ['Times e formato', 'Selecionar jogadores', 'Montar times', 'Registrar estatísticas'][this.state.step];
+    return ['Times e formato', 'Selecionar jogadores', 'Montar times', 'Registrar estatísticas', 'Partida ao vivo'][this.state.step];
   },
 
   renderStep() {
@@ -1040,12 +1049,20 @@ const MatchWizard = {
       const balanced = s.teamAIds.length === size && s.teamBIds.length === size;
       footer.innerHTML = `
         <button class="btn-secondary" id="mw-back">Voltar</button>
-        <button class="btn-primary" id="mw-next" style="flex:1;" ${balanced ? '' : 'disabled style="opacity:.4;flex:1;"'}>Continuar</button>`;
+        <button class="btn-secondary" id="mw-manual" style="flex:1;" ${balanced ? '' : 'disabled style="opacity:.4;flex:1;"'}>Manual</button>
+        <button class="btn-primary" id="mw-live" style="flex:1;" ${balanced ? '' : 'disabled style="opacity:.4;flex:1;"'}>PARTIDA AO VIVO</button>`;
       document.getElementById('mw-back').onclick = () => { s.step = 1; this.renderStep(); };
-      document.getElementById('mw-next').onclick = () => {
+      document.getElementById('mw-manual').onclick = () => {
         if (!balanced) { Toast.show(`Cada time precisa de ${size} jogadores`); return; }
         [...s.teamAIds, ...s.teamBIds].forEach((id) => { if (!s.statsMap[id]) s.statsMap[id] = { points: 0, assists: 0, threePoints: 0 }; });
         s.step = 3; this.renderStep();
+      };
+      document.getElementById('mw-live').onclick = () => {
+        if (!balanced) { Toast.show(`Cada time precisa de ${size} jogadores`); return; }
+        [...s.teamAIds, ...s.teamBIds].forEach((id) => { if (!s.statsMap[id]) s.statsMap[id] = { points: 0, assists: 0, threePoints: 0 }; });
+        this.initializeLiveGame();
+        s.step = 4;
+        this.renderStep();
       };
       return;
     }
@@ -1053,6 +1070,270 @@ const MatchWizard = {
     if (s.step === 3) {
       this.renderStatsStep(body, footer);
     }
+
+    if (s.step === 4) {
+      this.renderLiveGame(body, footer);
+    }
+  },
+
+  initializeLiveGame() {
+    const existingEvents = Array.isArray(this.state.statsMap._liveEvents) ? this.state.statsMap._liveEvents : [];
+    this.state.live = {
+      durationMinutes: 10,
+      totalSeconds: 600,
+      remainingSeconds: 600,
+      started: false,
+      running: false,
+      finished: false,
+      endAt: null,
+      timerId: null,
+      wakeLock: null,
+      audioContext: null,
+      events: existingEvents.slice(),
+      actionTeam: null,
+      selectedPlayerId: null,
+    };
+  },
+
+  clearLiveTimer() {
+    const live = this.state?.live;
+    if (live?.timerId) clearInterval(live.timerId);
+    if (live) live.timerId = null;
+  },
+
+  async requestLiveWakeLock() {
+    try {
+      if ('wakeLock' in navigator && !this.state.live.wakeLock)
+        this.state.live.wakeLock = await navigator.wakeLock.request('screen');
+    } catch (err) {
+      console.warn('Não foi possível manter a tela ligada.', err);
+    }
+  },
+
+  async releaseLiveWakeLock() {
+    const live = this.state?.live;
+    if (!live?.wakeLock) return;
+    try { await live.wakeLock.release(); } catch {}
+    live.wakeLock = null;
+  },
+
+  formatLiveTime(seconds) {
+    const safe = Math.max(0, Math.ceil(seconds));
+    return `${String(Math.floor(safe / 60)).padStart(2, '0')}:${String(safe % 60).padStart(2, '0')}`;
+  },
+
+  startLiveTimer() {
+    const live = this.state.live;
+    this.clearLiveTimer();
+    live.running = true;
+    live.finished = false;
+    live.endAt = Date.now() + live.remainingSeconds * 1000;
+    live.timerId = setInterval(() => {
+      live.remainingSeconds = Math.max(0, Math.ceil((live.endAt - Date.now()) / 1000));
+      this.updateLiveClock();
+      if (live.remainingSeconds <= 0) this.finishLiveTimer();
+    }, 250);
+    this.requestLiveWakeLock();
+    this.updateLiveClock();
+  },
+
+  pauseLiveTimer() {
+    const live = this.state.live;
+    if (!live.running) return;
+    live.remainingSeconds = Math.max(0, Math.ceil((live.endAt - Date.now()) / 1000));
+    live.running = false;
+    this.clearLiveTimer();
+    this.releaseLiveWakeLock();
+    this.renderStep();
+  },
+
+  finishLiveTimer() {
+    const live = this.state.live;
+    live.remainingSeconds = 0;
+    live.running = false;
+    live.finished = true;
+    this.clearLiveTimer();
+    this.releaseLiveWakeLock();
+    this.playLiveAlarm();
+    if (navigator.vibrate) navigator.vibrate([500, 180, 500, 180, 900]);
+    this.renderStep();
+  },
+
+  playLiveAlarm() {
+    try {
+      const live = this.state.live;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      live.audioContext = live.audioContext || new AudioCtx();
+      const ctx = live.audioContext;
+      ctx.resume();
+      [0, .42, .84, 1.26].forEach((delay, index) => {
+        const oscillator = ctx.createOscillator();
+        const gain = ctx.createGain();
+        oscillator.type = index % 2 ? 'square' : 'sine';
+        oscillator.frequency.value = index % 2 ? 880 : 1100;
+        gain.gain.setValueAtTime(.0001, ctx.currentTime + delay);
+        gain.gain.exponentialRampToValueAtTime(.75, ctx.currentTime + delay + .02);
+        gain.gain.exponentialRampToValueAtTime(.0001, ctx.currentTime + delay + .32);
+        oscillator.connect(gain).connect(ctx.destination);
+        oscillator.start(ctx.currentTime + delay);
+        oscillator.stop(ctx.currentTime + delay + .34);
+      });
+    } catch (err) {
+      console.warn('Não foi possível tocar o alarme.', err);
+    }
+  },
+
+  updateLiveClock() {
+    const live = this.state.live;
+    const clock = document.getElementById('live-clock');
+    const progress = document.getElementById('live-progress-fill');
+    if (clock) clock.textContent = this.formatLiveTime(live.remainingSeconds);
+    if (progress) progress.style.width = `${live.totalSeconds ? live.remainingSeconds / live.totalSeconds * 100 : 0}%`;
+  },
+
+  liveScore(side) {
+    const ids = side === 'A' ? this.state.teamAIds : this.state.teamBIds;
+    return ids.reduce((sum, id) => sum + (Number(this.state.statsMap[id]?.points) || 0), 0);
+  },
+
+  recordLiveAction(type, value = 0) {
+    const s = this.state;
+    const live = s.live;
+    const playerId = live.selectedPlayerId;
+    if (!playerId) { Toast.show('Escolha o jogador'); return; }
+    const stats = s.statsMap[playerId] || (s.statsMap[playerId] = { points: 0, assists: 0, threePoints: 0 });
+    if (type === 'points') stats.points += value;
+    if (type === 'three') { stats.points += 3; stats.threePoints += 1; }
+    if (type === 'assist') stats.assists += 1;
+    const elapsed = Math.max(0, live.totalSeconds - live.remainingSeconds);
+    live.events.push({
+      id: Utils.uid(), team: live.actionTeam, playerId, type, value,
+      elapsedSeconds: elapsed,
+    });
+    live.actionTeam = null;
+    live.selectedPlayerId = null;
+    this.renderStep();
+  },
+
+  undoLiveEvent() {
+    const live = this.state.live;
+    const event = live.events.pop();
+    if (!event) return;
+    const stats = this.state.statsMap[event.playerId];
+    if (stats) {
+      if (event.type === 'points') stats.points = Math.max(0, stats.points - event.value);
+      if (event.type === 'three') { stats.points = Math.max(0, stats.points - 3); stats.threePoints = Math.max(0, stats.threePoints - 1); }
+      if (event.type === 'assist') stats.assists = Math.max(0, stats.assists - 1);
+    }
+    this.renderStep();
+  },
+
+  renderLiveGame(body, footer) {
+    const s = this.state;
+    const live = s.live;
+    if (!live.started) {
+      body.innerHTML = `
+        <div class="live-setup">
+          <div class="live-setup-icon">⏱</div>
+          <h3>Defina a duração da partida</h3>
+          <p>Quando o cronômetro zerar, o celular tocará um alarme e vibrará.</p>
+          <div class="field"><label for="live-duration">Duração em minutos</label><input type="number" id="live-duration" min="1" max="180" value="${live.durationMinutes}"></div>
+          <div class="live-duration-chips">${[10, 15, 20, 30, 40].map((minutes) => `<button type="button" class="filter-chip" data-live-minutes="${minutes}">${minutes} min</button>`).join('')}</div>
+        </div>`;
+      footer.innerHTML = `<button class="btn-secondary" id="live-back">Voltar</button><button class="btn-primary" id="live-start" style="flex:1;">Iniciar partida</button>`;
+      body.querySelectorAll('[data-live-minutes]').forEach((button) => {
+        button.onclick = () => { document.getElementById('live-duration').value = button.dataset.liveMinutes; };
+      });
+      document.getElementById('live-back').onclick = () => { s.step = 2; this.renderStep(); };
+      document.getElementById('live-start').onclick = () => {
+        const minutes = Math.max(1, Math.min(180, Number(document.getElementById('live-duration').value) || 10));
+        live.durationMinutes = minutes;
+        live.totalSeconds = minutes * 60;
+        live.remainingSeconds = live.totalSeconds;
+        live.started = true;
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (AudioCtx) live.audioContext = new AudioCtx();
+        } catch {}
+        this.startLiveTimer();
+        this.renderStep();
+      };
+      return;
+    }
+
+    const scoreA = this.liveScore('A');
+    const scoreB = this.liveScore('B');
+    const eventLabel = (event) => event.type === 'assist' ? 'assistência' : event.type === 'three' ? '+3 pontos' : `+${event.value} ponto${event.value === 1 ? '' : 's'}`;
+    const eventsFor = (team) => live.events.filter((event) => event.team === team).slice().reverse().map((event) => {
+      const player = Players.byId(event.playerId);
+      return `<div class="live-event type-${event.type}"><span>${Utils.escapeHtml(player?.name || '?')}</span><strong>${eventLabel(event)} · ${this.formatLiveTime(event.elapsedSeconds)}</strong></div>`;
+    }).join('') || '<div class="live-no-events">Nenhuma ação</div>';
+
+    body.innerHTML = `
+      <div class="live-clock-panel ${live.finished ? 'finished' : ''}">
+        <div class="live-status ${live.finished ? 'finished' : ''}">${live.finished ? 'Tempo encerrado' : live.running ? 'Partida em andamento' : 'Partida pausada'}</div>
+        <div class="live-clock" id="live-clock">${this.formatLiveTime(live.remainingSeconds)}</div>
+        <div class="live-clock-caption">tempo restante</div>
+        <div class="live-progress"><div id="live-progress-fill" style="width:${live.remainingSeconds / live.totalSeconds * 100}%"></div></div>
+      </div>
+      <div class="live-scoreboard">
+        <div class="live-team"><div class="live-team-mark">${Utils.initials(s.teamAName)}</div><span>${Utils.escapeHtml(s.teamAName)}</span><strong>${scoreA}</strong><button type="button" class="live-action-btn" data-live-team="A" ${live.finished ? 'disabled' : ''}><b>+</b> Registrar ação</button></div>
+        <div class="live-versus"><span>×</span><small>AO VIVO</small></div>
+        <div class="live-team"><div class="live-team-mark">${Utils.initials(s.teamBName)}</div><span>${Utils.escapeHtml(s.teamBName)}</span><strong>${scoreB}</strong><button type="button" class="live-action-btn" data-live-team="B" ${live.finished ? 'disabled' : ''}><b>+</b> Registrar ação</button></div>
+      </div>
+      <div class="live-timeline"><div><h4>${Utils.escapeHtml(s.teamAName)}</h4>${eventsFor('A')}</div><div><h4>${Utils.escapeHtml(s.teamBName)}</h4>${eventsFor('B')}</div></div>
+      ${live.actionTeam ? this.liveActionPanelHtml(live.actionTeam) : ''}`;
+
+    body.querySelectorAll('[data-live-team]').forEach((button) => {
+      button.onclick = () => { live.actionTeam = button.dataset.liveTeam; live.selectedPlayerId = null; this.renderStep(); };
+    });
+    body.querySelectorAll('[data-live-player]').forEach((button) => {
+      button.onclick = () => { live.selectedPlayerId = button.dataset.livePlayer; this.renderStep(); };
+    });
+    body.querySelectorAll('[data-live-action]').forEach((button) => {
+      button.onclick = () => this.recordLiveAction(button.dataset.liveAction, Number(button.dataset.value) || 0);
+    });
+    const cancelAction = document.getElementById('live-action-cancel');
+    if (cancelAction) cancelAction.onclick = () => { live.actionTeam = null; live.selectedPlayerId = null; this.renderStep(); };
+
+    footer.innerHTML = live.finished
+      ? `<button class="btn-secondary" id="live-undo" ${live.events.length ? '' : 'disabled'}>Desfazer</button><button class="btn-primary" id="live-review" style="flex:1;">Revisar e salvar</button>`
+      : `<button class="btn-secondary" id="live-undo" ${live.events.length ? '' : 'disabled'}>Desfazer</button><button class="btn-secondary" id="live-toggle">${live.running ? 'Pausar' : 'Continuar'}</button><button class="btn-danger" id="live-finish">Encerrar</button>`;
+    document.getElementById('live-undo').onclick = () => this.undoLiveEvent();
+    const toggle = document.getElementById('live-toggle');
+    if (toggle) toggle.onclick = () => live.running ? this.pauseLiveTimer() : this.startLiveTimer();
+    const finish = document.getElementById('live-finish');
+    if (finish) finish.onclick = () => { live.running = false; live.finished = true; this.clearLiveTimer(); this.releaseLiveWakeLock(); this.renderStep(); };
+    const review = document.getElementById('live-review');
+    if (review) review.onclick = () => {
+      s.statsMap._liveEvents = live.events;
+      s.statsMap._liveDurationSeconds = live.totalSeconds;
+      s.finalScoreA = scoreA;
+      s.finalScoreB = scoreB;
+      s.scoreAManual = false;
+      s.scoreBManual = false;
+      s.step = 3;
+      this.renderStep();
+    };
+  },
+
+  liveActionPanelHtml(team) {
+    const s = this.state;
+    const live = s.live;
+    const ids = team === 'A' ? s.teamAIds : s.teamBIds;
+    return `<div class="live-action-panel">
+      <div class="live-action-head"><div><span>Registrar ação</span><strong>${Utils.escapeHtml(team === 'A' ? s.teamAName : s.teamBName)}</strong></div><button type="button" id="live-action-cancel">×</button></div>
+      <div class="live-player-grid">${ids.map((id) => {
+        const player = Players.byId(id);
+        return `<button type="button" class="${live.selectedPlayerId === id ? 'selected' : ''}" data-live-player="${id}">${Utils.avatarHtml(player, 'sm')}<span>${Utils.escapeHtml(player?.name || '?')}</span></button>`;
+      }).join('')}</div>
+      <div class="live-action-grid">
+        <button type="button" data-live-action="points" data-value="1"><strong>+1</strong><span>Lance livre</span></button>
+        <button type="button" data-live-action="points" data-value="2"><strong>+2</strong><span>Cesta</span></button>
+        <button type="button" data-live-action="three" data-value="3"><strong>+3</strong><span>Bola de três</span></button>
+        <button type="button" data-live-action="assist" data-value="1"><strong>AST</strong><span>Assistência</span></button>
+      </div>
+    </div>`;
   },
 
   teamColHtml(ids, side) {
@@ -1231,6 +1512,8 @@ const MatchWizard = {
     if (s.editingId) await Matches.update(s.editingId, payload);
     else await Matches.add(payload);
 
+    this.clearLiveTimer();
+    this.releaseLiveWakeLock();
     Modal.close();
     Toast.show(tie ? 'Partida salva — empate de MVP' : 'Partida salva!');
     Router.go('matches');
@@ -1743,6 +2026,14 @@ const UI = {
       .sort((a, b) => b.points - a.points)[0] || null;
     const leaderA = leaderFor(m.teamAIds);
     const leaderB = leaderFor(m.teamBIds);
+    const liveEvents = Array.isArray(m.stats?._liveEvents) ? m.stats._liveEvents : [];
+    const savedEventLabel = (event) => event.type === 'assist'
+      ? 'assistência'
+      : event.type === 'three' ? '+3 pontos' : `+${event.value} ponto${event.value === 1 ? '' : 's'}`;
+    const savedEventsFor = (team) => liveEvents
+      .filter((event) => event.team === team)
+      .map((event) => `<div class="live-event type-${event.type}"><span>${Utils.escapeHtml(Players.byId(event.playerId)?.name || '?')}</span><strong>${savedEventLabel(event)} · ${MatchWizard.formatLiveTime(event.elapsedSeconds)}</strong></div>`)
+      .join('') || '<div class="live-no-events">Nenhuma ação</div>';
 
     const tableFor = (ids) => `
       <table class="stat-table">
@@ -1785,6 +2076,13 @@ const UI = {
           <div><span>Cestinha ${Utils.escapeHtml(m.teamB)}</span><strong>${leaderB ? `${Utils.escapeHtml(leaderB.player.name)} · ${leaderB.points} pts` : '—'}</strong></div>
         </div>
       </div>
+
+      ${liveEvents.length ? `
+        <div class="section-sub">Linha do tempo</div>
+        <div class="live-timeline saved-live-timeline">
+          <div><h4>${Utils.escapeHtml(m.teamA)}</h4>${savedEventsFor('A')}</div>
+          <div><h4>${Utils.escapeHtml(m.teamB)}</h4>${savedEventsFor('B')}</div>
+        </div>` : ''}
 
       ${mvp ? `<div class="mvp-banner"><div><div class="mtag">⭐ MVP DA PARTIDA</div><div class="mname">${Utils.escapeHtml(mvp.name)}</div></div></div>`
         : (m.mvpTie ? `<div class="mvp-banner"><div><div class="mtag">⭐ EMPATE DE MVP</div><div class="mname">${m.mvpTie.map((id) => Utils.escapeHtml(Players.byId(id)?.name || '?')).join(' / ')}</div></div></div>` : '')}
